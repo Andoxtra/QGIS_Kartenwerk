@@ -319,7 +319,12 @@ def _add_side(layout: QgsPrintLayout, slot: Slot, geom: config.PageGeometry) -> 
     _shift(layout, p, slot.dx, slot.dy)
 
 
-def _create_layout(project: QgsProject) -> QgsPrintLayout:
+def sides(back: bool = True) -> tuple[str, ...]:
+    """The sides printed: front and back, or the front alone (single-sided)."""
+    return SIDES if back else SIDES[:1]
+
+
+def _create_layout(project: QgsProject, back: bool = True) -> QgsPrintLayout:
     geom = config.page_geometry()
     _use_scale(geom)
     layout = QgsPrintLayout(project)
@@ -327,33 +332,38 @@ def _create_layout(project: QgsProject) -> QgsPrintLayout:
     layout.initializeDefaults()
     pages = layout.pageCollection()
     pages.page(0).setPageSize(QgsLayoutSize(geom.page_w, geom.page_h, _MM))
-    back_page = QgsLayoutItemPage(layout)
-    back_page.setPageSize(QgsLayoutSize(geom.page_w, geom.page_h, _MM))
-    pages.addPage(back_page)
+    if back:
+        back_page = QgsLayoutItemPage(layout)
+        back_page.setPageSize(QgsLayoutSize(geom.page_w, geom.page_h, _MM))
+        pages.addPage(back_page)
 
-    for side in SIDES:
+    for side in sides(back):
         _add_side(layout, default_slot(side), geom)
 
-    layout.setCustomProperty(_PROP, _signature())
+    layout.setCustomProperty(_PROP, _signature(back))
     project.layoutManager().addLayout(layout)
     return layout
 
 
-def _signature() -> str:
+def _signature(back: bool = True) -> str:
     dx, dy = config.duplex_offset(two_up=False)
-    return f"{LAYOUT_VERSION}|{config.page_geometry().signature()}|{dx:.2f}|{dy:.2f}"
+    return (f"{LAYOUT_VERSION}|{config.page_geometry().signature()}|{dx:.2f}|{dy:.2f}"
+            f"|{'duplex' if back else 'front'}")
 
 
-def _is_current(layout: QgsPrintLayout) -> bool:
+def _is_current(layout: QgsPrintLayout, back: bool = True) -> bool:
     return (
-        layout.customProperty(_PROP) == _signature()
-        and layout.pageCollection().pageCount() == 2
-        and all(layout.itemById(f"{side}_corner") is not None for side in SIDES)
+        layout.customProperty(_PROP) == _signature(back)
+        and layout.pageCollection().pageCount() == len(sides(back))
+        and all(layout.itemById(f"{side}_corner") is not None for side in sides(back))
     )
 
 
-def ensure_layout(project: QgsProject, force: bool = False) -> QgsPrintLayout:
-    """Return the two-page layout, rebuilding it when page format, scale, overlap or design changed."""
+def ensure_layout(project: QgsProject, force: bool = False, back: bool = True) -> QgsPrintLayout:
+    """Return the sheet layout, rebuilding it when page format, scale, overlap or design changed.
+
+    ``back``: two pages (front, back) or the front page alone.
+    """
     manager = project.layoutManager()
     for name in LEGACY_LAYOUTS:
         old = manager.layoutByName(name)
@@ -361,10 +371,10 @@ def ensure_layout(project: QgsProject, force: bool = False) -> QgsPrintLayout:
             manager.removeLayout(old)
 
     layout = manager.layoutByName(LAYOUT_NAME)
-    if layout is not None and (force or not _is_current(layout)):
+    if layout is not None and (force or not _is_current(layout, back)):
         manager.removeLayout(layout)
         layout = None
-    return layout if layout is not None else _create_layout(project)
+    return layout if layout is not None else _create_layout(project, back)
 
 
 # ---------------------------------------------------------------------------
@@ -373,7 +383,8 @@ def ensure_layout(project: QgsProject, force: bool = False) -> QgsPrintLayout:
 def n_up_layout(project: QgsProject, count: int,
                 mode: tuple,
                 offset: tuple[float, float] | None = None,
-                ) -> tuple[QgsPrintLayout, list[tuple[Slot, Slot]]]:
+                back: bool = True,
+                ) -> tuple[QgsPrintLayout, list[tuple[Slot, Slot | None]]]:
     """Layout with several sheets placed in the grid of a print-file mode on one paper.
 
     ``mode`` is a config.PRINT_MODES entry (sheets, paper, orientation, cols, rows).
@@ -382,6 +393,7 @@ def n_up_layout(project: QgsProject, count: int,
     'flip on short edge' for landscape paper), so rows stay and columns swap: the back
     of the sheet in column c goes to column cols-1-c, right behind its front. Returns
     the layout (not added to the project) and the (front slot, back slot) of each sheet.
+    Without ``back`` every page holds fronts only and the back slots are None.
     """
     geom = config.page_geometry()
     _use_scale(geom)
@@ -393,7 +405,8 @@ def n_up_layout(project: QgsProject, count: int,
     pages = layout.pageCollection()
     per_page = cols * rows
     pairs = (count + per_page - 1) // per_page
-    for index in range(pairs * 2):
+    step = 2 if back else 1  # pages per group of sheets
+    for index in range(pairs * step):
         page = pages.page(0) if index == 0 else QgsLayoutItemPage(layout)
         page.setPageSize(QgsLayoutSize(paper_w, paper_h, _MM))
         if index:
@@ -412,18 +425,20 @@ def n_up_layout(project: QgsProject, count: int,
         x = grid_x0 + col * geom.page_w
         y = grid_y0 + row * geom.page_h
         back_x = paper_w - x - geom.page_w  # mirrored about the paper centre
-        front = Slot("front", 2 * pair, y, f"s{i}f_", x0=x)
-        back = Slot("back", 2 * pair + 1, y, f"s{i}b_", dx=dx, dy=dy, x0=back_x)
+        front = Slot("front", step * pair, y, f"s{i}f_", x0=x)
         _add_side(layout, front, geom)
-        _add_side(layout, back, geom)
-        slots.append((front, back))
+        back_slot = None
+        if back:
+            back_slot = Slot("back", step * pair + 1, y, f"s{i}b_", dx=dx, dy=dy, x0=back_x)
+            _add_side(layout, back_slot, geom)
+        slots.append((front, back_slot))
 
     # Cut marks on the front pages, inside the printable area at every internal
     # grid boundary (horizontal lines between rows, vertical lines between columns).
     mark = u(6.0)
     safe = config.safe_mm()
     for pair in range(pairs):
-        page = 2 * pair
+        page = step * pair
         for col in range(1, cols):
             cx = grid_x0 + col * geom.page_w
             for y in (safe, paper_h - safe - mark):

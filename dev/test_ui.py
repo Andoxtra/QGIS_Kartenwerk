@@ -23,9 +23,10 @@ from qgis.core import (  # noqa: E402
 from qgis.PyQt.QtCore import Qt  # noqa: E402
 from qgis.PyQt.QtWidgets import QInputDialog, QMessageBox  # noqa: E402
 
-from kartenwerk import config, grid, layout  # noqa: E402
+from kartenwerk import config, grid, layout, quick  # noqa: E402
 from kartenwerk.dialog import SettingsDialog  # noqa: E402
 from kartenwerk.plugin import KartenwerkPlugin  # noqa: E402
+from kartenwerk.quick_dialog import QuickDialog  # noqa: E402
 
 failures = []
 
@@ -46,6 +47,99 @@ def set_aoi(aoi, bbox):
     aoi.updateExtents()
 
 
+def quick_wizard_checks(plugin, project, errors):
+    for key, value in {"page_format": "A5", "scale": 15000, "print_mode": 0, "back_side": True,
+                       "mirror_back_v2": False, "quick_location": "",
+                       "quick_width_km": 10.0, "quick_height_km": 10.0}.items():
+        config.set_setting(key, value)
+    dlg = QuickDialog(plugin.iface.mapCanvas())
+    check("wizard: nothing to create without a location", not dlg.create_button.isEnabled()
+          and "step 1" in dlg.summary.text(), dlg.summary.text())
+    dlg.location_edit.setText("Feldberg")
+    check("wizard: unreadable location explained", "Could not read" in dlg.location_note.text()
+          and not dlg.create_button.isEnabled())
+    dlg.location_edit.setText("47.8742, 8.0043")
+    check("wizard: location accepted, zone shown", dlg.create_button.isEnabled()
+          and "UTM zone 32N" in dlg.location_note.text(), dlg.location_note.text())
+    check("wizard: 10 × 10 km preset, recommended scale", dlg.size_combo.currentData() == "10x10"
+          and dlg.scale_combo.currentData() == 15000 and dlg.scale_spin.isHidden())
+    check("wizard: auto note names the national sources", "TopPlusOpen" in dlg.auto_note.text(),
+          dlg.auto_note.text())
+    first = dlg.estimate.sheets
+    check("wizard: summary counts paper", f"{first} sheets of A5 paper" in dlg.summary.text(),
+          dlg.summary.text())
+    from kartenwerk.quick_dialog import _select_data
+    _select_data(dlg.size_combo, "20x20")
+    check("wizard: 20 × 20 km needs more sheets", dlg.estimate.sheets > first
+          and dlg.width_spin.value() == 20.0)
+    dlg.width_spin.setValue(7.5)
+    check("wizard: typed size switches to 'Other size'", dlg.size_combo.currentData() == -1
+          and not dlg.width_spin.isHidden())
+    _select_data(dlg.format_combo, "A6")
+    check("wizard: A6 offers A6, A5 and A4 paper",
+          [dlg.paper_combo.itemData(i) for i in range(dlg.paper_combo.count())] == [0, 2, 4])
+    _select_data(dlg.paper_combo, 4)
+    check("wizard: 4 per page on A4", "A4 paper (4 maps per sheet" in dlg.summary.text(),
+          dlg.summary.text())
+    _select_data(dlg.format_combo, "A3")
+    check("wizard: A3 prints at actual size only", not dlg.paper_combo.isEnabled()
+          and dlg.estimate.sheets_per_page == 1)
+    _select_data(dlg.format_combo, "A5")
+    _select_data(dlg.paper_combo, 2)
+    dlg.back_check.setChecked(False)
+    check("wizard: no back side disables mirroring", not dlg.mirror_check.isEnabled()
+          and not dlg.back_combo.isEnabled() and "single-sided" in dlg.summary.text())
+    dlg.back_check.setChecked(True)
+    dlg.mirror_check.setChecked(True)
+    _select_data(dlg.scale_combo, -1)
+    dlg.scale_spin.setValue(17300)
+    dlg._snap_scale()
+    check("wizard: other scale rounded", dlg.values()["scale"] == 17500
+          and not dlg.scale_spin.isHidden())
+    values = dlg.values()
+    check("wizard: values", (values["page_format"], values["print_mode"], values["back_side"],
+                             values["mirror_back_v2"], values["quick_location"])
+          == ("A5", 2, True, True, "47.8742, 8.0043"), values)
+    dlg.close()
+
+    # Picking the centre on the map.
+    canvas = plugin.iface.mapCanvas()
+    dlg = QuickDialog(canvas)
+    from qgis.core import QgsCoordinateReferenceSystem, QgsPointXY
+    canvas.setDestinationCrs(QgsCoordinateReferenceSystem("EPSG:4326"))
+    dlg._start_pick()
+    dlg._picked(QgsPointXY(8.0043, 47.8742))
+    check("wizard: picked point fills the location", dlg.location_edit.text() == "47.87420, 8.00430"
+          and dlg._map_tool is None, dlg.location_edit.text())
+    dlg.close()
+
+    # Create: grid with exactly the estimated sheets, all selected; export is stubbed.
+    exported = []
+    plugin.export_sheets = lambda: exported.append(1)
+    plugin.quick_map_series()
+    dlg = plugin.quick_dialog
+    dlg.location_edit.setText("47.8742, 8.0043")
+    _select_data(dlg.size_combo, "5x5")
+    _select_data(dlg.format_combo, "A5")
+    _select_data(dlg.scale_combo, 15000)
+    expected = dlg.estimate.sheets
+    asked = []
+    QMessageBox.question = staticmethod(lambda *a, **k: asked.append(a[2]) or QMessageBox.Yes)
+    dlg.create_button.click()
+    g = grid.get_grid_layer(project)
+    check("wizard create: drawn work area replaced after asking", len(asked) == 1)
+    check("wizard create: grid = estimate, all selected", g.featureCount() == expected
+          and g.selectedFeatureCount() == expected, (g.featureCount(), expected))
+    check("wizard create: export started", exported == [1])
+    check("wizard create: settings stored", config.get_setting("quick_location") == "47.8742, 8.0043"
+          and config.page_format() == "A5" and config.scale() == 15000)
+    plugin.quick_map_series()
+    plugin.quick_dialog.create_button.click()
+    check("wizard create again: no question for its own work area", len(asked) == 1
+          and exported == [1, 1])
+    del plugin.export_sheets
+
+
 def main() -> int:
     errors = []
     QMessageBox.warning = staticmethod(lambda *a, **k: errors.append(a[2]))
@@ -58,6 +152,7 @@ def main() -> int:
         QgsSettings().remove("kartenwerk/mirror_back_v2")
         config.set_setting("two_up", True)  # became print mode 2
         QgsSettings().remove("kartenwerk/print_mode")
+        QgsSettings().remove("kartenwerk/quick_shown")
         project = QgsProject.instance()
         project.clear()
         project.setFileName(str(work / "p.qgz"))
@@ -69,8 +164,9 @@ def main() -> int:
         check("two sheets per page migrated to print mode 2",
               QgsSettings().value("kartenwerk/two_up") is None and config.get_int("print_mode") == 2)
         config.set_setting("print_mode", 0)
+        check("first start: wizard opens once", config.get_bool("quick_shown"))
         actions = [a.text() for a in plugin.actions]
-        check("actions", actions == ["Draw work area", "Generate grid", "Select sheets",
+        check("actions", actions == ["Quick map series", "Draw work area", "Generate grid", "Select sheets",
                                      "Number sheets", "Name sheet", "Export selection",
                                      "Settings"], actions)
         check("export disabled without selection", not plugin.export_button.isEnabled())
@@ -188,6 +284,8 @@ def main() -> int:
               <= set(values), sorted(values))
         check("auto note names the national sources", "TopPlusOpen" in dlg.auto_note.text(),
               dlg.auto_note.text())
+
+        quick_wizard_checks(plugin, project, errors)
 
         plugin.unload()
         check("unexpected error messages", [e for e in errors if e not in (

@@ -308,6 +308,24 @@ def _aoi_geometry(aoi_layer: QgsVectorLayer, target_crs: QgsCoordinateReferenceS
     return aoi
 
 
+def cell_range(bbox: QgsRectangle, cell_w: float, cell_h: float,
+               exact: bool = False) -> tuple[int, int, int, int]:
+    """(col_min, col_max, row_min, row_max) of the grid cells overlapping ``bbox`` (UTM metres).
+
+    ``exact``: a cell that only touches the right/top edge of ``bbox`` is left out, so a
+    rectangle is covered by exactly the cells it needs.
+    """
+    def last(value: float, size: float) -> int:
+        index = value / size
+        return math.ceil(index) - 1 if exact else math.floor(index)
+
+    col_min = math.floor((bbox.xMinimum() - config.GRID_ORIGIN_E) / cell_w)
+    col_max = last(bbox.xMaximum() - config.GRID_ORIGIN_E, cell_w)
+    row_min = math.floor((bbox.yMinimum() - config.GRID_ORIGIN_N) / cell_h)
+    row_max = last(bbox.yMaximum() - config.GRID_ORIGIN_N, cell_h)
+    return col_min, max(col_min, col_max), row_min, max(row_min, row_max)
+
+
 def generate_grid(
     project: QgsProject,
     aoi_layer: QgsVectorLayer,
@@ -315,9 +333,11 @@ def generate_grid(
     cell_h: float | None = None,
     gpkg_path: Path | None = None,
     set_project_crs: bool = True,
+    buffer_cells: int = 1,
 ) -> tuple[QgsVectorLayer, int, str | None]:
     """Build the sheet grid in the work area's UTM zone.
 
+    ``buffer_cells``: how many cells the grid reaches beyond the work area.
     Returns (grid_layer, cell count, warning or None).
     """
     geom = config.page_geometry()
@@ -329,14 +349,44 @@ def generate_grid(
     zone, hemisphere, warning = aoi_zone(aoi_layer)
     target_crs = crs_mod.utm_crs(zone, hemisphere)
     aoi = _aoi_geometry(aoi_layer, target_crs)
-    buffered = aoi.buffer(max(cell_w, cell_h), 8)
-    bbox = buffered.boundingBox()
+    buffered = aoi.buffer(max(cell_w, cell_h) * buffer_cells, 8) if buffer_cells > 0 else aoi
+    ranges = cell_range(buffered.boundingBox(), cell_w, cell_h)
+    count = _fill_grid(project, zone, hemisphere, ranges, cell_w, cell_h, gpkg_path,
+                       keep=buffered, aoi=aoi)
+    if set_project_crs:
+        project.setCrs(target_crs)
+    return get_grid_layer(project), count, warning
 
-    col_min = math.floor((bbox.xMinimum() - config.GRID_ORIGIN_E) / cell_w)
-    col_max = math.floor((bbox.xMaximum() - config.GRID_ORIGIN_E) / cell_w)
-    row_min = math.floor((bbox.yMinimum() - config.GRID_ORIGIN_N) / cell_h)
-    row_max = math.floor((bbox.yMaximum() - config.GRID_ORIGIN_N) / cell_h)
 
+def generate_grid_for_rect(
+    project: QgsProject,
+    zone: int,
+    hemisphere: str,
+    rect: QgsRectangle,
+    gpkg_path: Path | None = None,
+    set_project_crs: bool = True,
+) -> tuple[QgsVectorLayer, int]:
+    """Grid of exactly the cells that cover ``rect`` (UTM metres of the given zone).
+
+    Used by the quick wizard; every cell counts as inside the work area.
+    Returns (grid_layer, cell count).
+    """
+    geom = config.page_geometry()
+    ranges = cell_range(rect, geom.cell_w, geom.cell_h, exact=True)
+    count = _fill_grid(project, zone, hemisphere, ranges, geom.cell_w, geom.cell_h, gpkg_path)
+    if set_project_crs:
+        project.setCrs(crs_mod.utm_crs(zone, hemisphere))
+    return get_grid_layer(project), count
+
+
+def _fill_grid(project, zone, hemisphere, ranges, cell_w, cell_h, gpkg_path,
+               keep: QgsGeometry | None = None, aoi: QgsGeometry | None = None) -> int:
+    """Replace the grid layer's cells with the cells in ``ranges``.
+
+    ``keep``: only cells intersecting it are created; ``aoi``: sets ``in_aoi``
+    (None: every cell is inside). Returns the number of cells.
+    """
+    col_min, col_max, row_min, row_max = ranges
     grid_layer = ensure_grid_layer(project, zone, hemisphere, gpkg_path)
     previous = _numbers_and_names(grid_layer, cell_w, cell_h)
     field_names = [f.name() for f in grid_layer.fields()]
@@ -348,7 +398,7 @@ def generate_grid(
             e_max = e_min + cell_w
             n_max = n_min + cell_h
             cell = QgsGeometry.fromRect(QgsRectangle(e_min, n_min, e_max, n_max))
-            if not cell.intersects(buffered):
+            if keep is not None and not cell.intersects(keep):
                 continue
             feat = QgsFeature(grid_layer.fields())
             feat.setGeometry(cell)
@@ -368,7 +418,7 @@ def generate_grid(
                 "center_n": (n_min + n_max) / 2.0,
                 "sheet_no": number,
                 "sheet_name": name,
-                "in_aoi": 1 if cell.intersects(aoi) else 0,
+                "in_aoi": 1 if aoi is None or cell.intersects(aoi) else 0,
             }
             feat.setAttributes([values.get(name) for name in field_names])
             features.append(feat)
@@ -382,10 +432,7 @@ def generate_grid(
     grid_layer.dataProvider().addFeatures(features)
     grid_layer.updateExtents()
     grid_layer.triggerRepaint()
-
-    if set_project_crs:
-        project.setCrs(target_crs)
-    return grid_layer, len(features), warning
+    return len(features)
 
 
 def _numbers_and_names(grid_layer: QgsVectorLayer, cell_w: float, cell_h: float) -> dict:
