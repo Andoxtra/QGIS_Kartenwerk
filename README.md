@@ -2,6 +2,9 @@
 
 ![Example sheet: topographic front and mirrored aerial back](examples/example_preview.jpg)
 
+**New to QGIS? Start with [Getting started](docs/GETTING_STARTED.md)**: install
+once, type coordinates and an area size, get printable PDFs.
+
 *Example sheet (A5, 1:15 000, Black Forest): front and mirrored back.
 [PDF](examples/Sheet_05_32N-R2985C0167.pdf) · map data © BKG (CC BY 4.0) and
 © LGL BW (dl-de/by-2-0).*
@@ -130,6 +133,35 @@ the plugin appears under **Plugins → Kartenwerk** and as a toolbar and dock.
 
 ## Quick start
 
+### A: Quick map series (easiest)
+
+**Quick map series** (first button in the dock; opens by itself on the very
+first start) needs no drawing:
+
+1. Enter the centre as coordinates (`48.0503, 8.2079`, `48°3'1"N 8°12'28"E`,
+   a Google Maps link) or click **Pick on map**.
+2. Choose the area (5 × 5, 10 × 10, 20 × 20 km or any size) and the scale.
+3. Choose the front map and back image (Automatic by default) and optionally
+   your own route file (GPX, KML, GeoJSON, …), which is added as an overlay.
+4. Choose the size of one map and the paper in your printer (e.g. A5 maps,
+   two per A4 sheet).
+5. Choose whether an aerial image is printed on the back, and whether it is
+   mirrored.
+
+A summary below the form updates with every change: sheets (columns × rows),
+ground covered, sheets of paper (+1 overview page) and the duplex setting.
+The preview on the map shows the area and the sheets. Sheets follow the fixed
+grid, so they usually cover a little more than the requested area. More than
+50 sheets trigger a reminder of the free tile servers' fair-use policies.
+
+**Create PDFs** replaces the work area with the rectangle (it asks first if
+you drew one yourself), builds the grid without the extra buffer cells,
+selects and numbers all sheets, exports them and shows a short printing
+checklist. The choices are stored as normal settings, so the step-by-step
+workflow below continues from them.
+
+### B: Step by step
+
 1. Open a QGIS project (or `kartenwerk.qgz`, see below) and save it. The
    plugin stores its GeoPackage (`kartenwerk.gpkg`) and the default `output/`
    folder next to the project. Without a saved project they go to
@@ -179,6 +211,7 @@ count.
 | Resolution (dpi) | `300` | Render and PDF resolution. |
 | Front/Back format | `PNG` | `PNG` (lossless) or `JPEG` (faster, smaller). |
 | JPEG quality | `92` | 50–100. |
+| Back side | on | Print an aerial image on the back. Off: single-sided, one-page sheet PDFs and print file; no imagery is downloaded. |
 | Mirror the back side | off | On: the aerial back is mirrored left↔right and lines up with the front when held against the light. Off: the back is printed normally oriented, like a second map. |
 | Print file | None | Also writes a print file with several sheets combined on one larger paper with cut marks: `2 × A5 on A4`, `2 × A6 on A5` or `4 × A6 on A4`. A2, A3 and A4 print at actual size. |
 | Duplex offset | 0 / 0 mm | Moves all back-side content to compensate a printer's duplex shift; separate values for the sheet PDFs and the print file. See [Printing](#printing). |
@@ -363,11 +396,14 @@ QGIS_Kartenwerk/
 ├── kartenwerk.qgz              # example QGIS project
 ├── kartenwerk.gpkg             # work area (+ generated grid)
 ├── examples/                   # example sheet and print-file PDFs (map data © BKG / LGL BW)
+├── docs/GETTING_STARTED.md     # install and first maps, for new QGIS users
 ├── setup_project.py            # rebuild the project (keeps work-area polygons)
 ├── install_plugin.py           # install into a QGIS profile / build ZIP
 ├── plugin/kartenwerk/
 │   ├── plugin.py               # toolbar, dock, actions
 │   ├── dialog.py               # settings dialog
+│   ├── quick.py                # quick map series: coordinates, area → sheets and paper
+│   ├── quick_dialog.py         # quick map series wizard
 │   ├── config.py               # geometry, paths, settings
 │   ├── crs.py                  # UTM zone selection, grid convergence, MGRS squares
 │   ├── wmm.py, WMM2025.COF     # World Magnetic Model (magnetic declination)

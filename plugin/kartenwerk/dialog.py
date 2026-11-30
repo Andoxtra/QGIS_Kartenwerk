@@ -201,6 +201,9 @@ class SettingsDialog(QDialog):
         self.jpeg_quality.setSuffix(" %")
         self.jpeg_quality.setValue(config.get_int("jpeg_quality"))
 
+        self.back_side = QCheckBox("Print an aerial image on the back (off: single-sided, "
+                                   "front only)")
+        self.back_side.setChecked(config.get_bool("back_side"))
         self.mirror_back = QCheckBox("Mirror the back side (lines up with the front when held "
                                      "against the light)")
         self.mirror_back.setChecked(config.get_bool("mirror_back_v2"))
@@ -208,6 +211,9 @@ class SettingsDialog(QDialog):
             "On: the aerial image on the back is mirrored left↔right, so its features lie exactly "
             "behind the same features on the front.\nOff: the back shows the aerial image "
             "normally oriented, easier to read on its own.")
+
+        self.back_side.toggled.connect(self.mirror_back.setEnabled)
+        self.mirror_back.setEnabled(self.back_side.isChecked())
 
         self.print_mode = QComboBox()
         self.print_mode.setToolTip(
@@ -232,6 +238,7 @@ class SettingsDialog(QDialog):
         form.addRow("Front format", self.front_format)
         form.addRow("Back format", self.back_format)
         form.addRow("JPEG quality", self.jpeg_quality)
+        form.addRow("", self.back_side)
         form.addRow("", self.mirror_back)
         form.addRow("Print file", self.print_mode)
         form.addRow("Duplex offset, sheet PDFs",
@@ -515,6 +522,7 @@ class SettingsDialog(QDialog):
             "auto_number": self.auto_number.isChecked(),
             "print_mode": int(self.print_mode.currentData() or 0),
             "render_cache": self.render_cache.isChecked(),
+            "back_side": self.back_side.isChecked(),
             "mirror_back_v2": self.mirror_back.isChecked(),
             "overview_basemap": self.overview_combo.currentData() or "opentopomap",
             "overview_color": self.overview_color.color().name(),

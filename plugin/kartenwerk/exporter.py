@@ -55,14 +55,17 @@ class ExportResult(list):
         self.print_file: Path | None = None
 
 
-def _export_print_file(project, jobs: list[dict], out_dir: Path, dpi: int, geom, mode) -> Path:
-    """One PDF with several sheets per page on the chosen paper, ready for duplex printing."""
+def _export_print_file(project, jobs: list[dict], out_dir: Path, dpi: int, geom, mode,
+                       back: bool = True) -> Path:
+    """One PDF with several sheets per page on the chosen paper, ready for (duplex) printing."""
     sheets, paper, *_ = mode
-    print_layout, slots = layout.n_up_layout(project, len(jobs), mode)
+    print_layout, slots = layout.n_up_layout(project, len(jobs), mode, back=back)
     temp: list[Path] = []
     try:
         for job, (front_slot, back_slot) in zip(jobs, slots):
             for side, slot in (("front", front_slot), ("back", back_slot)):
+                if slot is None:
+                    continue
                 temp += layout.update_side(print_layout, side, job["sheet"], job["images"][side],
                                            job["neighbour"], job["text"][side], job["info"], slot)
         return layout.export_pdf(print_layout, out_dir / f"Print_{sheets}-per-page_{paper}.pdf",
@@ -217,7 +220,9 @@ def export_sheets(
                 "Please run 'Generate grid' again."
             )
 
-    print_layout = layout.ensure_layout(project)
+    back_side = bool(settings.get("back_side", True))
+    sides = layout.sides(back_side)
+    print_layout = layout.ensure_layout(project, back=back_side)
     lookup = grid.neighbour_map(grid_layer)
 
     dpi = int(settings["dpi"])
@@ -231,8 +236,11 @@ def export_sheets(
             QgsRectangle(sheet["e_min"], sheet["n_min"], sheet["e_max"], sheet["n_max"]))
     bbox = crs_mod.to_lonlat_bbox(selection, utm)
     front = sources.resolve(project, sources.TOPO, settings["front_basemap"], bbox, zone, hemisphere)
-    back = sources.resolve(project, sources.IMAGERY, settings["back_basemap"], bbox, zone, hemisphere)
-    ext = {side: ".jpg" if settings[f"{side}_format"] == "JPEG" else ".png" for side in layout.SIDES}
+    resolved = {"front": front}
+    if back_side:  # front-only: the aerial imagery is not even downloaded
+        resolved["back"] = sources.resolve(project, sources.IMAGERY, settings["back_basemap"], bbox,
+                                           zone, hemisphere)
+    ext = {side: ".jpg" if settings[f"{side}_format"] == "JPEG" else ".png" for side in sides}
 
     mirror_back = bool(settings.get("mirror_back", False))
 
@@ -279,8 +287,8 @@ def export_sheets(
                            "sheets": sheets, "date": print_date, "run": run,
                            "mirror_back": mirror_back}
             job["text"] = {side: settings[f"{side}_attribution"].strip() or job["attribution"][side]
-                           for side in layout.SIDES}
-            for side in layout.SIDES:
+                           for side in sides}
+            for side in sides:
                 job["temp"] += layout.update_side(print_layout, side, job["sheet"],
                                                   job["images"][side], neighbour,
                                                   job["text"][side], job["info"])
@@ -323,16 +331,16 @@ def export_sheets(
                     "stem": stem,
                     "pdf": out_dir / f"{stem}.pdf",
                     "images": {side: temp_dir / f"{run}{sheet['sheet_id']}_{side}{ext[side]}"
-                               for side in layout.SIDES},
+                               for side in sides},
                     "attribution": {},
                     "futures": [],
                     "temp": [],
                 }
                 try:
-                    for side, resolved in (("front", front), ("back", back)):
+                    for side in sides:
                         layers, labels = side_overlays[side]
                         image, job["attribution"][side], to_store = _render_side(
-                            project, resolved, extent, utm, dpi, width_px, height_px,
+                            project, resolved[side], extent, utm, dpi, width_px, height_px,
                             zone, hemisphere, cell, layers, labels, use_cache)
                         if to_store:
                             job["futures"].append(pool.submit(cache.store, *to_store))
@@ -364,7 +372,7 @@ def export_sheets(
     if print_jobs:
         try:
             result.print_file = _export_print_file(project, print_jobs, out_dir, dpi, geom,
-                                                   print_mode)
+                                                   print_mode, back=back_side)
         except Exception as exc:
             errors.append(f"{print_mode[0]} sheets per page print file: {exc}")
         finally:

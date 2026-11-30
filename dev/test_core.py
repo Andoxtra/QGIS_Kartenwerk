@@ -29,7 +29,7 @@ from qgis.core import (  # noqa: E402
 app = QgsApplication([], False)
 app.initQgis()
 
-from kartenwerk import cache, config, crs, exporter, grid, layout, sources  # noqa: E402
+from kartenwerk import cache, config, crs, exporter, grid, layout, quick, sources  # noqa: E402
 
 OUT = HERE / "out"
 failures = []
@@ -275,6 +275,113 @@ def layout_checks(fmt, scale_denom):
     measured = (dark[-1] - dark[0]) / px if dark else 0
     check(f"{fmt}: scale bar {metres:g} m = {length:.2f} mm", abs(measured - length) < 0.4,
           round(measured, 2))
+
+
+def quick_checks(work: Path):
+    """Offline checks for the quick map series: coordinates, estimate = grid, front-only layouts."""
+    import math
+    print("== quick map series (offline)", flush=True)
+    near = lambda a, b: all(abs(x - y) < 1e-4 for x, y in zip(a, b))  # noqa: E731
+    for text, expected in (
+        ("48.0503, 8.2079", (48.0503, 8.2079)),
+        ("48.0503 8.2079", (48.0503, 8.2079)),
+        ("48.0503,8.2079", (48.0503, 8.2079)),
+        ("48,0503 8,2079", (48.0503, 8.2079)),
+        ("48,0503; 8,2079", (48.0503, 8.2079)),
+        ("N 48.0503 E 8.2079", (48.0503, 8.2079)),
+        ("8.2079E 48.0503N", (48.0503, 8.2079)),
+        ("48.0503 N, 8.2079 W", (48.0503, -8.2079)),
+        ("-33.8688, 151.2093", (-33.8688, 151.2093)),
+        ("33.8688 S 151.2093 E", (-33.8688, 151.2093)),
+        ("48°3'1.08\"N 8°12'28.44\"E", (48.0503, 8.2079)),
+        ("48° 3.018' N, 8° 12.474' O", (48.0503, 8.2079)),
+        ("https://www.google.com/maps/@48.0503,8.2079,15z", (48.0503, 8.2079)),
+    ):
+        try:
+            got = quick.parse_coordinates(text)
+        except ValueError as exc:
+            got = str(exc)
+        check(f"coordinates {text!r}", isinstance(got, tuple) and near(got, expected), got)
+    for text in ("", "Feldberg", "48.05", "95, 8", "85, 10", "48.05, 8.2, 3"):
+        try:
+            quick.parse_coordinates(text)
+            check(f"coordinates {text!r} rejected", False)
+        except ValueError:
+            check(f"coordinates {text!r} rejected", True)
+
+    config.set_setting("printer_margin", 5)
+    project = QgsProject.instance()
+    project.clear()
+    gpkg = work / "quick.gpkg"
+    gpkg.unlink(missing_ok=True)
+    for fmt, scale_denom, (lat, lon), (w, h) in (
+        ("A5", 15000, (48.0503, 8.2079), (10, 10)),
+        ("A6", 25000, (-45.03, 168.68), (7.3, 4.1)),
+        ("A4", 15000, (39.99, -105.28), (20, 5)),
+        ("A5", 10000, (0.5, 3.0), (3, 3)),  # zone edge at 3° E, close to the equator
+    ):
+        config.set_setting("page_format", fmt)
+        config.set_setting("scale", scale_denom)
+        zone, hemisphere, rect = quick.area_rect(lat, lon, w, h)
+        est = quick.estimate(rect, fmt, scale_denom, config.overlap())
+        g, count = quick.create_series(project, lat, lon, w, h, gpkg_path=gpkg)
+        label = f"quick {fmt} 1:{scale_denom} {w}×{h} km at {lat}, {lon}"
+        check(f"{label}: estimate = grid", est.sheets == count == g.featureCount(),
+              (est.cols, est.rows, count))
+        check(f"{label}: all sheets selected and numbered 1…n",
+              g.selectedFeatureCount() == count
+              and sorted(int(f["sheet_no"]) for f in g.getFeatures()) == list(range(1, count + 1)))
+        block = g.extent()
+        check(f"{label}: sheets cover the area", block.contains(rect), (block.toString(0), rect.toString(0)))
+        geom = config.page_geometry()
+        check(f"{label}: no spare column/row",
+              block.width() - rect.width() < 2 * geom.cell_w
+              and block.height() - rect.height() < 2 * geom.cell_h)
+        check(f"{label}: zone", crs.zone_label(*grid.grid_zone(g)) == crs.zone_label(zone, hemisphere))
+        aoi = grid.get_aoi_layer(project)
+        check(f"{label}: one work area", aoi.featureCount() == 1)
+
+    config.set_setting("page_format", "A5")
+    config.set_setting("scale", 15000)
+    _, _, rect = quick.area_rect(48.0503, 8.2079, 10, 10)
+    est = quick.estimate(rect, "A5", 15000, 5, 2, True, True)
+    check("estimate: 10 × 10 km A5 1:15 000 is 4–5 × 6–7 sheets",
+          est.cols in (4, 5) and est.rows in (6, 7), (est.cols, est.rows))
+    check("estimate: 2 per page on A4", est.paper == "A4" and est.sheets_per_page == 2
+          and est.paper_sheets == math.ceil(est.sheets / 2) and est.printed_sides == 2 * est.paper_sheets)
+    check("estimate: summary", "A4 paper (2 maps per sheet" in est.summary()
+          and "flip on long edge" in est.summary() and "mirrored" in est.summary(), est.summary())
+    one = quick.estimate(rect, "A5", 15000, 5, 0, False, True)
+    check("estimate: single-sided, one per sheet", one.paper == "A5" and one.paper_sheets == one.sheets
+          and one.printed_sides == one.sheets and not one.mirror_back
+          and "single-sided" in one.summary(), one.summary())
+    a6 = quick.estimate(rect, "A6", 15000, 5, 4)
+    check("estimate: 4 × A6 on A4", a6.paper == "A4" and a6.paper_sheets == math.ceil(a6.sheets / 4))
+    check("estimate: print mode not offered for A3 is ignored",
+          quick.estimate(rect, "A3", 15000, 5, 2).sheets_per_page == 1)
+    big = quick.estimate(quick.area_rect(48.05, 8.2, 40, 40)[2], "A6", 10000, 5)
+    check("estimate: large series flagged", big.large and not est.large, big.sheets)
+    check("paper options A6", [o[0] for o in quick.paper_options("A6")] == [0, 2, 4])
+    check("paper options A3", [o[0] for o in quick.paper_options("A3")] == [0])
+    text = quick.print_checklist("A5", 2, True, 15000, "Print_2-per-page_A4.pdf")
+    check("checklist: print file, long edge, 66.7 mm", "Print_2-per-page_A4.pdf" in text
+          and "flip on long edge" in text and "66.7 mm" in text, text)
+    text = quick.print_checklist("A4", 0, False, 25000)
+    check("checklist: single-sided, 40 mm", "single-sided" in text and "40 mm" in text, text)
+
+    # Front only: one page per sheet, fronts only in the print file.
+    front_only = layout.ensure_layout(project, back=False)
+    check("front-only layout has one page", front_only.pageCollection().pageCount() == 1
+          and front_only.itemById("back_corner") is None)
+    duplex = layout.ensure_layout(project)
+    check("duplex layout rebuilt with two pages", duplex.pageCollection().pageCount() == 2)
+    lay, slots = layout.n_up_layout(project, 3, config.PRINT_MODES["A5"][0], back=False)
+    check("front-only 2-per-page: 2 pages, no back slots",
+          lay.pageCollection().pageCount() == 2 and all(b is None for _, b in slots)
+          and [f.page for f, _ in slots] == [0, 0, 1], [f.page for f, _ in slots])
+    lay, slots = layout.n_up_layout(project, 3, config.PRINT_MODES["A5"][0])
+    check("duplex 2-per-page: 4 pages", lay.pageCollection().pageCount() == 4
+          and [(f.page, b.page) for f, b in slots] == [(0, 1), (0, 1), (2, 3)])
 
 
 def feature_checks(work: Path):
@@ -573,6 +680,9 @@ def run_region(name, work: Path, project, aoi, gpkg):
         keep_cache=True,
     )
     check(f"{name}: PDFs written", len(written) == len(ids), [p.name for p in written])
+    expected_pages = 2 if config.get_bool("back_side") else 1
+    pages = [len(re.findall(rb"/Type\s*/Page[^s]", p.read_bytes())) for p in written]
+    check(f"{name}: {expected_pages} page(s) per sheet", set(pages) == {expected_pages}, pages)
     for warning in written.warnings:
         print("   warning:", warning)
     if name == "bw":
@@ -611,6 +721,7 @@ def main(selected):
     work.mkdir(parents=True)
     config.set_cache_dir(work)
     legacy_migration(work)
+    quick_checks(work)
     feature_checks(work)
     for fmt, scale_denom, margin in (("A5", 15000, 5), ("A2", 25000, 5), ("A4", 10000, 5),
                                      ("A5", 15000, 3), ("A3", 20000, 4),
@@ -643,6 +754,7 @@ def main(selected):
     # Regions run in one session, so every region after the first is a zone switch.
     for name in selected:
         config.set_setting("print_mode", 2 if name == "bw" else 0)
+        config.set_setting("back_side", name != "nl")  # nl: front only, no imagery download
         try:
             run_region(name, work, project, aoi, gpkg)
         except Exception:

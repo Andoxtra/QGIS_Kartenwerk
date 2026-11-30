@@ -2,7 +2,7 @@
 name=Kartenwerk
 qgisMinimumVersion=3.28
 description=Printable duplex map series anywhere in the world: topographic front, aerial back (optionally mirrored), metric UTM grid.
-version=2.2.0
+version=2.3.0
 author=Chappie147
 # Required by plugins.qgis.org before uploading (publicly visible):
 email=
@@ -17,6 +17,10 @@ deprecated=False
 hasProcessingProvider=no
 tags=map,atlas,print,topography,aerial,utm,grid,duplex,magnetic declination
 changelog=
+    2.3.0
+    - Quick map series: coordinates and an area size instead of drawing, with a live count of sheets and paper
+    - Back side can be switched off for single-sided, front-only maps
+    - Getting started guide for new QGIS users
     2.2.0
     - Your own layers (e.g. a GPX route) drawn on the map, optionally also on the back
     - Duplex test pages and back-side offset to compensate printer shift

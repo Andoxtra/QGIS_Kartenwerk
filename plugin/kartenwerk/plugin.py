@@ -9,7 +9,7 @@ from qgis.core import (
     QgsReferencedRectangle,
 )
 from qgis.gui import QgsDockWidget
-from qgis.PyQt.QtCore import Qt, QUrl
+from qgis.PyQt.QtCore import Qt, QTimer, QUrl
 from qgis.PyQt.QtGui import QDesktopServices, QFont
 from qgis.PyQt.QtWidgets import (
     QAction,
@@ -24,7 +24,8 @@ from qgis.PyQt.QtWidgets import (
     QWidget,
 )
 
-from . import config, crs as crs_mod, dialog, exporter, grid, layout, services
+from . import config, crs as crs_mod, dialog, exporter, grid, layout, quick, services
+from .quick_dialog import QuickDialog
 
 _GRID_NAMES = (config.GRID_LAYER, *config.LEGACY_GRID_LAYERS)
 
@@ -38,6 +39,7 @@ class KartenwerkPlugin:
         self.title_label = None
         self.count_label = None
         self.export_button = None
+        self.quick_dialog = None
         self._grid_layer = None
 
     # ------------------------------------------------------------------
@@ -59,6 +61,10 @@ class KartenwerkPlugin:
         project.layersWillBeRemoved.connect(self._on_layers_removed)
         project.readProject.connect(self._on_project_read)
         self._connect_grid()
+        if not config.get_bool("quick_shown"):
+            # First start: open the easy way right away (after QGIS has finished loading).
+            config.set_setting("quick_shown", True)
+            QTimer.singleShot(0, self.quick_map_series)
 
     def unload(self):
         project = QgsProject.instance()
@@ -72,6 +78,10 @@ class KartenwerkPlugin:
             except (TypeError, RuntimeError):
                 pass
         self._disconnect_grid()
+        if self.quick_dialog is not None:
+            self.quick_dialog.close()
+            self.quick_dialog.deleteLater()
+            self.quick_dialog = None
 
         for action in self.actions:
             self.iface.removePluginMenu("Kartenwerk", action)
@@ -96,6 +106,7 @@ class KartenwerkPlugin:
             self.actions.append(action)
             return action
 
+        make("Quick map series", "mActionNewMap.svg", self.quick_map_series)
         make("Draw work area", "mActionAddPolygon.svg", self.draw_aoi)
         make("Generate grid", "mActionAddTable.svg", self.generate_grid)
         make("Select sheets", "mActionSelect.svg", self.select_sheets)
@@ -121,6 +132,8 @@ class KartenwerkPlugin:
         box.addWidget(self.title_label)
 
         help_text = QLabel(
+            "Easiest: Quick map series – enter coordinates and an area size.\n\n"
+            "Or step by step:\n"
             "1. Draw work area\n"
             "2. Generate grid\n"
             "3. Select sheets (click / Ctrl / Shift)\n"
@@ -137,6 +150,9 @@ class KartenwerkPlugin:
             box.addWidget(button)
             if action.text() == "Export selection":
                 self.export_button = button
+            if action.text() == "Quick map series":
+                button.setFont(bold)
+                button.setMinimumHeight(32)
 
         self.count_label = QLabel()
         self.count_label.setFont(bold)
@@ -197,22 +213,89 @@ class KartenwerkPlugin:
     # ------------------------------------------------------------------
     # actions
     # ------------------------------------------------------------------
+    def _ensure_basemap(self) -> bool:
+        """A new project shows an empty white canvas: add basemaps so users see where they are.
+
+        Returns True when they were added.
+        """
+        project = QgsProject.instance()
+        if any(layer.type() == QgsMapLayer.RasterLayer for layer in project.mapLayers().values()):
+            return False
+        services.ensure_basemaps(project)
+        if project.crs().authid() in ("", "EPSG:4326"):
+            project.setCrs(QgsCoordinateReferenceSystem("EPSG:3857"))  # familiar web-map view
+        return True
+
+    def quick_map_series(self):
+        if self.quick_dialog is not None:
+            self.quick_dialog.show()
+            self.quick_dialog.raise_()
+            self.quick_dialog.activateWindow()
+            return
+        try:
+            self._ensure_basemap()
+        except Exception as exc:  # no internet: the wizard still works without a map
+            self.iface.messageBar().pushWarning("Kartenwerk", str(exc))
+        self.quick_dialog = QuickDialog(self.iface.mapCanvas(), self.iface.mainWindow())
+        self.quick_dialog.create_requested.connect(self._quick_create)
+        self.quick_dialog.finished.connect(self._quick_closed)
+        self.quick_dialog.show()
+
+    def _quick_closed(self, *args):
+        if self.quick_dialog is not None:
+            self.quick_dialog.deleteLater()
+            self.quick_dialog = None
+
+    def _quick_create(self):
+        dlg = self.quick_dialog
+        if dlg is None or dlg.point is None:
+            return
+        project = QgsProject.instance()
+        aoi = grid.get_aoi_layer(project)
+        drawn = [f for f in aoi.getFeatures() if f["name"] != quick.WORK_AREA_NAME] \
+            if aoi is not None and aoi.fields().indexFromName("name") >= 0 else []
+        if drawn and QMessageBox.question(
+                dlg, "Kartenwerk – Quick map series",
+                "This project already has a work area you drew. The quick map series "
+                "replaces it. Continue?") != QMessageBox.Yes:
+            return
+        try:
+            if dlg.route_layers:
+                overlay_ids = list(config.project_overlays(project))
+                for route in dlg.route_layers:
+                    project.addMapLayer(route)
+                    overlay_ids.append(route.id())
+                config.set_project_overlays(overlay_ids, config.project_overlays_on_back(project))
+                dlg.route_layers = []
+                dlg.route_edit.clear()
+            grid_layer, count = quick.create_series(
+                project, *dlg.point, dlg.width_spin.value(), dlg.height_spin.value())
+        except Exception as exc:
+            self._error("Quick map series", str(exc))
+            return
+        self._connect_grid()
+        estimate = dlg.estimate
+        dlg.close()
+        canvas = self.iface.mapCanvas()
+        canvas.setReferencedExtent(QgsReferencedRectangle(grid_layer.extent(), grid_layer.crs()))
+        canvas.refresh()
+        written = self.export_sheets()
+        if written:
+            QMessageBox.information(
+                self.iface.mainWindow(), "Kartenwerk – Your maps are ready",
+                f"{len(written)} map sheet(s) created in\n{config.output_dir()}\n\n"
+                "How to print:\n" + quick.print_checklist(
+                    estimate.page_format, estimate.sheets_per_page, estimate.back_side,
+                    estimate.scale, written.print_file.name if written.print_file else None))
+
     def draw_aoi(self):
         project = QgsProject.instance()
-        added_basemap = False
         try:
-            # A new project shows an empty white canvas: add a basemap so users
-            # can see where to draw.
-            if not any(layer.type() == QgsMapLayer.RasterLayer
-                       for layer in project.mapLayers().values()):
-                services.ensure_basemaps(project)
-                added_basemap = True
+            added_basemap = self._ensure_basemap()
             aoi = grid.ensure_aoi_layer(project)
         except Exception as exc:
             self._error("Work area", str(exc))
             return
-        if added_basemap and project.crs().authid() in ("", "EPSG:4326"):
-            project.setCrs(QgsCoordinateReferenceSystem("EPSG:3857"))  # familiar web-map view
         if not aoi.isEditable():
             aoi.startEditing()
         self.iface.setActiveLayer(aoi)
@@ -306,12 +389,12 @@ class KartenwerkPlugin:
         grid_layer = grid.get_grid_layer(project)
         if grid_layer is None:
             self._error("Export", "There is no grid yet.")
-            return
+            return None
         selected = grid.selected_sheets(grid_layer)
         if not selected:
             self._error("Export", "No sheets selected (or the grid is from an older version: "
                                   "please generate it again).")
-            return
+            return None
 
         settings = config.export_settings()
         progress = QProgressDialog(
@@ -334,7 +417,7 @@ class KartenwerkPlugin:
         except Exception as exc:
             progress.close()
             QMessageBox.warning(self.iface.mainWindow(), "Kartenwerk – Export", str(exc))
-            return
+            return None
         finally:
             QApplication.restoreOverrideCursor()
 
@@ -354,6 +437,7 @@ class KartenwerkPlugin:
                 QDesktopServices.openUrl(QUrl.fromLocalFile(str(out_dir)))
         else:
             self._error("Export", "No PDFs were created.")
+        return written
 
     def show_settings(self):
         dlg = dialog.SettingsDialog(self.iface.mainWindow())

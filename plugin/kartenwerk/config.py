@@ -302,6 +302,8 @@ def _defaults() -> dict:
         # Mirror the back so it lines up with the front when held against the light.
         # Off by default: a normally oriented aerial back is easier to read on its own.
         "mirror_back_v2": False,
+        # Print an aerial image on the back at all; off gives single-sided, one-page sheets.
+        "back_side": True,
         # Overview page: map behind the sheet diagram ("none", catalog key, "layer:<name>")
         # and the colour of sheet outlines/numbers on it.
         "overview_basemap": "opentopomap",
@@ -317,6 +319,11 @@ def _defaults() -> dict:
         "front_format": "PNG",
         "back_format": "PNG",
         "jpeg_quality": 92,
+        # Quick map series wizard: last inputs, and whether it was opened automatically once.
+        "quick_location": "",
+        "quick_width_km": 10.0,
+        "quick_height_km": 10.0,
+        "quick_shown": False,
         # optional override; empty → the source's own attribution
         "front_attribution": "",
         "back_attribution": "",
@@ -411,6 +418,7 @@ def export_settings() -> dict:
         "print_mode": (print_mode() or (0,))[0],
         "render_cache": get_bool("render_cache"),
         "mirror_back": get_bool("mirror_back_v2"),
+        "back_side": get_bool("back_side"),
         "overview_basemap": str(get_setting("overview_basemap") or "opentopomap"),
         "overview_color": str(get_setting("overview_color") or "#c8005a"),
         "open_folder": get_bool("open_folder"),
